@@ -130,9 +130,8 @@ class MaterialImportDialog(QDialog):
 
         Steps:
             1. Create the main layout and the form layout for user input fields.
-            2. Create line edits for material lookup inputs and set the default
-               materials database path to a sibling "materials_validation.json"
-               file.
+            2. Create line edits for material lookup inputs and default to the
+               application's configured materials database.
             3. Create the mock-mode checkbox and add all inputs to the form.
             4. Create the status label and read-only output area for lookup
                results.
@@ -146,7 +145,6 @@ class MaterialImportDialog(QDialog):
         Notes:
             - The output text box is read-only because lookup results are
               displayed for review rather than edited directly here.
-            - The default database path is resolved relative to the current file.
         """
         layout = QVBoxLayout(self)
 
@@ -157,9 +155,8 @@ class MaterialImportDialog(QDialog):
         self.site_bpns_edit = QLineEdit()
         self.materials_db_path_edit = QLineEdit()
 
-        self.materials_db_path_edit.setText(
-            str(Path(__file__).resolve().parent / "app_data/materials_validation.json")
-        )
+        default_path = Path(__file__).resolve().parent / "app_data/materials_validation.json"
+        self.materials_db_path_edit.setText(str(getattr(self.parent(), "materials_json", default_path)))
 
         self.mock_mode_checkbox = QCheckBox("Mock mode")
         self.mock_mode_checkbox.setChecked(True)
@@ -385,8 +382,7 @@ class MaterialImportDialog(QDialog):
             does not return a value.
 
         Notes:
-            - The follow-up update dialog uses the sibling
-              "materials_validation.json" file next to this Python module.
+            - The follow-up update dialog uses the selected materials database path.
             - The imported material name comes from self.last_result.material_key.
             - Exceptions during merge or update startup are surfaced in a
               critical message box.
@@ -412,7 +408,7 @@ class MaterialImportDialog(QDialog):
             lookup_material = self.last_result.output
             lookup_country_alpha2 = extract_country_alpha2_from_lookup_material(lookup_material)
 
-            json_path = str(Path(__file__).with_name("materials_validation.json"))
+            json_path = database_path
             material_name = self.last_result.material_key
 
             updated = open_or_create_material_update_from_import(

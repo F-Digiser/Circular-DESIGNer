@@ -18,6 +18,7 @@
 from __future__ import annotations
 import sys
 import json
+import math
 import re
 import uuid
 from typing import Any, Dict, List, Iterable, Optional, Tuple
@@ -76,8 +77,15 @@ from material_import_dialog import MaterialImportDialog
 
 from pathlib import Path
 from material_update_dialog import open_material_update_dialog
+from assembly_mass import accumulate_volume_and_mass
 from assembly_time_service import compute_joining_assembly_time
+from classification_service import (
+    collect_part_classifications,
+    find_parent_classification,
+    update_assembly_classifications,
+)
 from tool_change_planner import compute_min_tool_changes
+from r_strategy_weights import validate_goal_weights
 from mirror_assigned_connections import (
     mirror_empty_assigned_connections_and_delete,
     synchronize_assigned_connections_by_richer_side,
@@ -289,12 +297,16 @@ class Config:
         goal_to_r_strategy_json (str): Path to the JSON file mapping goals to R strategies.
     """
     def __init__(self):
+        # PyInstaller extracts bundled resources under BASE_DIR. Editable
+        # catalogues and weights live beside the executable, even for shortcuts.
+        app_dir = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else BASE_DIR
+        data_dir = app_dir / 'app_data'
         self.category_file = BASE_DIR / 'categories.json'
-        self.classification_json = 'app_data/classification_validation.json'
         self.joining_connections_json = BASE_DIR / 'joining_connections.json'
-        self.materials_json = 'app_data/materials_validation.json'
-        self.parameter_to_goal_json = 'app_data/parameter_to_goal.json'
-        self.goal_to_r_strategy_json = 'app_data/goal_to_r_strategy.json'
+        self.classification_json = data_dir / 'classification_validation.json'
+        self.materials_json = data_dir / 'materials_validation.json'
+        self.parameter_to_goal_json = data_dir / 'parameter_to_goal.json'
+        self.goal_to_r_strategy_json = data_dir / 'goal_to_r_strategy.json'
 
 
 class MainWindow(QMainWindow):
@@ -667,7 +679,11 @@ class MainWindow(QMainWindow):
             2. Display the dialog to the user.
             3. If the dialog is accepted, retrieve the updated goal data.
         """
-        dialog = GoalDialog(Config())
+        try:
+            dialog = GoalDialog(Config())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid goal weights", str(exc))
+            return
         if dialog.exec_() == QDialog.Accepted:
             data = dialog.get_data()
 
@@ -1133,6 +1149,7 @@ class ProjectDialog(QDialog):
         self.tree.clear()
         self.complete_structure = self.make_duplicate_names_unique(self.complete_structure)
         for root_node in self.complete_structure:
+            self.accumulate_volume_and_mass(root_node)
             root_item = QTreeWidgetItem([
                 root_node['name'],
                 f"{round(root_node.get('volume [mm^3]', 0), 3)}" if root_node.get('volume [mm^3]') is not None else '',
@@ -1364,6 +1381,9 @@ class ProjectDialog(QDialog):
             for i, child in enumerate(node['components']):
                 if child['id'] == node_id:
                     del node['components'][i]
+                    if not node['components']:
+                        # An emptied assembly must not carry its old subtotal as a leaf mass.
+                        node['volume [mm^3]'] = node['mass [kg]'] = node['total mass [kg]'] = 0.0
                     return True
                 if self._remove_recursive(child, node_id):
                     return True
@@ -2262,66 +2282,8 @@ class ProjectDialog(QDialog):
                 out.append(n)
         return out
 
-    def accumulate_volume_and_mass(self, node: dict) -> tuple[float, float]:
-        """
-        Aggregate volume and mass up the tree, filling part/assembly totals.
-
-        Steps:
-            1. Read the node's own volume and mass (or treat None as 0.0).
-            2. If the node has no components (leaf):
-                a. Set total mass to its own mass, if non-zero.
-                b. Return (volume, mass).
-            3. If the node has children:
-                a. Recursively call accumulate_volume_and_mass() on each child.
-                b. Sum child volumes and child masses.
-                c. If the node has no own volume, set it to the sum of child volumes.
-                d. If the node has no own mass, set it to the sum of child masses.
-                e. Set total mass to the sum of child masses (or node mass if children have none).
-            4. Return the node's effective (volume, mass).
-
-        Args:
-            node (dict): A node dictionary representing an assembly, part, or solid.
-
-        Returns:
-            tuple[float, float]: A tuple (volume_mm3, mass_kg) for this node,
-            reflecting its own values or aggregated child values.
-
-        Notes:
-            Calls itself recursively to walk the entire tree in post-order.
-        """
-        vol_self = node["volume [mm^3]"] or 0.0
-        mass_self = node["mass [kg]"] or 0.0
-
-        comps = node.get("components") or []
-        if not comps:
-            # leaf (solid or collapsed single-solid part)
-            node["total mass [kg]"] = mass_self if mass_self != 0.0 else node.get("total mass [kg]")
-            return vol_self, mass_self
-
-        total_child_vol = 0.0
-        total_child_mass = 0.0
-        for ch in comps:
-            cv, cm = self.accumulate_volume_and_mass(ch)
-            total_child_vol += cv
-            total_child_mass += cm
-
-        # if this node has no own volume, adopt sum of children
-        if (node["volume [mm^3]"] is None or node["volume [mm^3]"] == 0.0) and total_child_vol != 0.0:
-            node["volume [mm^3]"] = total_child_vol
-            vol_self = total_child_vol
-
-        # if this node has no own mass, adopt sum of children
-        if (node["mass [kg]"] is None or node["mass [kg]"] == 0.0) and total_child_mass != 0.0:
-            node["mass [kg]"] = total_child_mass
-            mass_self = total_child_mass
-
-        # total mass = whole subtree
-        if total_child_mass != 0.0:
-            node["total mass [kg]"] = total_child_mass
-        elif mass_self != 0.0:
-            node["total mass [kg]"] = mass_self
-
-        return vol_self, mass_self
+    # Also used outside the project editor when reopening assessed structures.
+    accumulate_volume_and_mass = staticmethod(accumulate_volume_and_mass)
 
     def process_step_file(self):
         """
@@ -2359,11 +2321,7 @@ class ProjectDialog(QDialog):
             self.LOG.exception("Failed to read STEP: %s", e); return 3
         base_unit = "mm"
         self.complete_structure = self.build_tree_json(xde, base_unit)
-        for node in self.complete_structure:
-            self.accumulate_volume_and_mass(node)
-        
-        
-        # Show the structure in the tree widget
+        # Populate refreshes all assembly totals before displaying the tree.
         self.populate()
         self.tree.expandAll()
 
@@ -2512,35 +2470,20 @@ class ProjectDialog(QDialog):
             else:
                 mass = None
 
-            # Recursively enrich components and calculate their mass
-            components = [enrich_node(child) for child in tree.get('components', [])]
-
-            if components:
-                # Calculate total mass: sum of 'total mass [kg]' or 'mass [kg]' of components
-                total_mass = sum(
-                    child.get('total mass [kg]', child.get('mass [kg]', 0)) 
-                    for child in components 
-                    if child.get('total mass [kg]') is not None or child.get('mass [kg]') is not None
-                )
-                # Calculate total volume: sum of volumes of components
-                total_volume = sum(child['volume [mm^3]'] for child in components if child['volume [mm^3]'] is not None)
-            else:
-                total_mass = mass
-                total_volume = volume
-
             enriched = {
-                'id': node_id,
-                'name': tree['name'],
-                'volume [mm^3]': total_volume,
+                **tree,
+                'volume [mm^3]': volume,
                 'density [kg/mm^3]': density,
                 'material': material,
                 'mass [kg]': mass,
-                'total mass [kg]': total_mass,
-                'components': components
+                'total mass [kg]': mass,
+                'components': [enrich_node(child) for child in tree.get('components', [])],
             }
             return enriched
 
         self.complete_structure = [enrich_node(tree) for tree in hierarchy]
+        for root in self.complete_structure:
+            self.accumulate_volume_and_mass(root)
         return self.complete_structure
 
     def build_hierarchy(self, usage_matches):
@@ -2897,9 +2840,6 @@ class ProjectDialog(QDialog):
         dialog = EditComponentDialog(self, node_data=node)
         if dialog.exec() == QDialog.Accepted:
             node.update(dialog.get_data())
-            # Re-propagate totals from every root downward
-            for root_node in self.complete_structure:
-                self.accumulate_volume_and_mass(root_node)
             self.populate()
             self.tree.expandAll()
             QMessageBox.information(self, "Success", "Component updated successfully.")
@@ -2923,7 +2863,7 @@ class AddComponentDialog(QDialog):
         if hasattr(parent, 'config') and parent.config:
             materials_path = parent.config.materials_json
         else:
-            materials_path = "app_data/materials_validation.json"
+            materials_path = Config().materials_json
 
         try:
             with open(materials_path, 'r', encoding='utf-8') as f:
@@ -3061,7 +3001,7 @@ class EditComponentDialog(QDialog):
         if hasattr(parent, 'config') and parent.config:
             materials_path = parent.config.materials_json
         else:
-            materials_path = "app_data/materials_validation.json"
+            materials_path = Config().materials_json
 
         try:
             with open(materials_path, 'r', encoding='utf-8') as f:
@@ -3545,92 +3485,24 @@ class SelectionDialog(QDialog):
             # If all components are assessed, update assembly classifications
             classification_structure = load_json_file(self.classification_json)
             data = self.structure
+            for root in data.get("data", []):
+                accumulate_volume_and_mass(root)
             self.update_assembly_classification(data, classification_structure)
             dump_file(data, self.structure_file_path)  # Save the updated structure back to the file
 
         self.accept()  # Proceed with the analysis
 
     def update_assembly_classification(self, data, classification_structure):
-        """
-        Assign the parent classification of the assembly based on its components' classifications.
-
-        This method determines the classification of the top-level assembly by analyzing
-        the classifications of its child components. It assigns the most appropriate parent
-        classification to the assembly.
-
-        Args:
-            data (dict): The hierarchical structure data containing the assembly and its components.
-            classification_structure (dict): The classification hierarchy used to determine
-                                            the parent classification.
-
-        Returns:
-            None
-
-        Notes:
-            - The top-level assembly is assumed to be the first item in the `data` list.
-            - The `collect_classifications` method is used to gather classifications from
-            the components of the assembly.
-            - The `find_parent_classification_from_list` method is used to determine the
-            parent classification based on the collected classifications.
-            - The determined classification is assigned to the `classification` key of the
-            top-level assembly.
-        """
-        #Get assembly data
-        assembly = data.get("data", [])[0]
-
-        # Collect all classifications from the components
-        classifications = self.collect_classifications(assembly)
-
-        # Find the parent classification for the collected classifications
-        parent_classification = self.find_parent_classification_from_list(classification_structure, classifications)
-
-        # Assign the parent classification to the assembly
-        data["classification"] = parent_classification
+        """Derive assembly classifications from the leaf parts' classification paths."""
+        return update_assembly_classifications(data, classification_structure)
 
     def collect_classifications(self, assembly):
-        """
-        Recursively collects all classifications from the components of an assembly and its subassemblies.
-        """
-        classifications = []
-        for component in assembly.get("components", []):
-            if "basic_parameters" in component and "classification" in component["basic_parameters"]:
-                classifications.append(component["basic_parameters"]["classification"])
-            # If the component is a subassembly, recursively collect classifications
-            if "components" in component and component["components"]:
-                classifications.extend(self.collect_classifications(component))
-        return classifications
+        """Collect leaf classifications without using stale subassembly classifications."""
+        return collect_part_classifications(assembly)
 
     def find_parent_classification_from_list(self, classification_structure, classifications):
-        """
-        Recursively collect all classifications from the components of an assembly and its subassemblies.
-
-        This method traverses the hierarchical structure of an assembly and collects the
-        classifications of all its components and subassemblies.
-
-        Args:
-            assembly (dict): The assembly data containing components and subassemblies.
-
-        Returns:
-            list: A list of classifications collected from the components and subassemblies.
-
-        Notes:
-            - Classifications are retrieved from the `basic_parameters` key of each component.
-            - If a component is a subassembly, the method recursively collects classifications
-            from its child components.
-        """
-        def traverse_structure(structure, path=[]):
-            for key, value in structure.items():
-                if isinstance(value, dict):
-                    # Check if all classifications are within this branch
-                    if all(cls in value for cls in classifications):
-                        return key
-                    # Recursively traverse deeper
-                    result = traverse_structure(value, path + [key])
-                    if result:
-                        return result
-            return None
-
-        return traverse_structure(classification_structure)
+        """Find the nearest shared parent across all depths of the classification tree."""
+        return find_parent_classification(classification_structure, classifications)
 
 class InfoDialog(QDialog):
     """
@@ -3678,8 +3550,9 @@ class InfoDialog(QDialog):
         self.material_file_path = config.materials_json
         self.joining_json_path = config.joining_connections_json
         self.classification_json = config.classification_json
+        self.config = config
         self.category_path = config.category_file
-        self.material_parameters = {}
+        self.material_parameters = deepcopy(item_data.get("material_parameters") or {})
         self.init_ui()
         self.deleted_connection = False
     
@@ -3983,12 +3856,11 @@ class InfoDialog(QDialog):
 
                 # Button: assess material
                 self.assess_material_button = QPushButton("Assess Material")
-                is_assessed = current_material in getattr(self, "material_parameters", {})
-                self.assess_material_button.setEnabled(not is_assessed)
                 self.assess_material_button.clicked.connect(self._on_assess_material_button_clicked)
 
                 # Connect combo change to status update
                 self.material_combo.currentIndexChanged.connect(self._update_material_status)
+                self._update_material_status()
 
                 self.material_row_layout.addWidget(QLabel("Material:"))
                 self.material_row_layout.addWidget(self.material_combo, 2)
@@ -4123,10 +3995,10 @@ class InfoDialog(QDialog):
         """
         self.classification_data = load_json_file(self.classification_json)
 
-        # Get the classification text that is already in basic_parameters
-        classification_item = self.item_data.get("basic_parameters", {}).get("classification", [])
-        if classification_item is None:
-            classification_item = []  # Default to an empty list if the key is missing or None
+        # Match whole names, including when a saved class contains another
+        # class name (e.g. "Socket Head Cap Screws" contains "Screws").
+        saved = self.item_data.get("basic_parameters", {}).get("classification")
+        classifications = [saved] if isinstance(saved, str) else (saved or [])
 
         def populate_tree(parent_item, data):
             """
@@ -4147,8 +4019,7 @@ class InfoDialog(QDialog):
                     # Check if the dictionary only contains the "Examples" key
                     if isinstance(value, dict) and len(value) == 1 and "Examples" in value:
                         tree_item = QTreeWidgetItem(parent_item, [key])
-                        # Preset checkbox state based on classification_item
-                        if key in classification_item:
+                        if key in classifications:
                             tree_item.setCheckState(0, Qt.Checked)
                         else:
                             tree_item.setCheckState(0, Qt.Unchecked)
@@ -4165,7 +4036,7 @@ class InfoDialog(QDialog):
                     else:
                         # Add non-dictionary entries as tree items
                         tree_item = QTreeWidgetItem(parent_item, [entry])
-                        if entry in classification_item:
+                        if entry in classifications:
                             tree_item.setCheckState(0, Qt.Checked)  # Set checkbox to checked
                         else:
                             tree_item.setCheckState(0, Qt.Unchecked)  # Set checkbox to unchecked
@@ -4768,10 +4639,6 @@ class InfoDialog(QDialog):
                 self.material_parameters = {}
             self.material_parameters[mat_key] = material_data
 
-            # Disable button (now assessed)
-            self.assess_material_button.setEnabled(False)
-
-            # Update dropdown text to show status
             self._update_material_status()
             return True
         return False
@@ -4781,14 +4648,16 @@ class InfoDialog(QDialog):
         if not hasattr(self, "material_combo"):
             return
         mat_key = self.material_combo.currentData()
+        self.assess_material_button.setEnabled(bool(mat_key))
         if not mat_key:
             return
 
         # Check if fully assessed
         if mat_key in self.material_parameters:
-            data = self.material_parameters[mat_key]
+            data = self.material_parameters[mat_key] or {}
             required = [
                 "recycling_percentage", "recyclate_content", "recycling_criticality",
+                "incineration_for_energy_recovery",
                 "environmental_harmfulness", "health_harmfulness", "monomaterial",
                 "additives_or_fillers", "surface_coatings", "availability"
             ]
@@ -5461,6 +5330,7 @@ class MaterialParameterDialog(QDialog):
         recycling_spinbox (QSpinBox): Input field for specifying the recycling percentage.
         recyclate_spinbox (QSpinBox): Input field for specifying the recyclate content percentage.
         recycling_criticality_combo (QComboBox): Dropdown for selecting if recycling is critical.
+        incineration_for_energy_recovery_combo (QComboBox): Dropdown for selecting if incineration can recover energy.
         environmental_harmfulness_combo (QComboBox): Dropdown for selecting if the material is environmentally harmful.
         health_harmfulness_combo (QComboBox): Dropdown for selecting if the material is harmful to health.
         monomaterial_combo (QComboBox): Dropdown for selecting if the material is monomaterial.
@@ -5516,6 +5386,11 @@ class MaterialParameterDialog(QDialog):
         self.recycling_criticality_combo.addItems(["Yes", "No"])
         form_layout.addRow("Recycling Criticality", self.recycling_criticality_combo)
 
+        self.incineration_for_energy_recovery_combo = QComboBox()
+        self.incineration_for_energy_recovery_combo.addItems(["Yes", "No"])
+        self.incineration_for_energy_recovery_combo.setCurrentText("No")
+        form_layout.addRow("Incineration for energy recovery", self.incineration_for_energy_recovery_combo)
+
         
 
         self.environmental_harmfulness_combo = QComboBox()
@@ -5566,6 +5441,7 @@ class MaterialParameterDialog(QDialog):
                 - "recyclate_content" (int): The recyclate content percentage.
                 - "density [kg/mm^3]" (float): The density in scientific notation.
                 - "recycling_criticality" (bool): Whether recycling is critical.
+                - "incineration_for_energy_recovery" (bool): Whether the material can be incinerated for energy recovery.
                 - "environmental_harmfulness" (bool): Whether the material is environmentally harmful.
                 - "health_harmfulness" (bool): Whether the material is harmful to health.
                 - "monomaterial" (bool): Whether the material is monomaterial.
@@ -5583,6 +5459,7 @@ class MaterialParameterDialog(QDialog):
             "recyclate_content": self.recyclate_spinbox.value(),
             "density [kg/mm^3]": density_scientific,  # Store density in scientific notation
             "recycling_criticality": self.recycling_criticality_combo.currentText() == "Yes",
+            "incineration_for_energy_recovery": self.incineration_for_energy_recovery_combo.currentText() == "Yes",
             "environmental_harmfulness": self.environmental_harmfulness_combo.currentText() == "Yes",
             "health_harmfulness": self.health_harmfulness_combo.currentText() == "Yes",
             "monomaterial": self.monomaterial_combo.currentText() == "Yes",
@@ -5638,6 +5515,7 @@ class MaterialParameterAssessmentDialog(QDialog):
         recycling_spinbox (QSpinBox): Input field for specifying the recycling percentage.
         recyclate_spinbox (QSpinBox): Input field for specifying the recyclate content percentage.
         recycling_criticality_combo (QComboBox): Dropdown for selecting if recycling is critical.
+        incineration_for_energy_recovery_combo (QComboBox): Dropdown for selecting if incineration can recover energy.
         environmental_harmfulness_combo (QComboBox): Dropdown for selecting if the material is environmentally harmful.
         health_harmfulness_combo (QComboBox): Dropdown for selecting if the material is harmful to health.
         monomaterial_combo (QComboBox): Dropdown for selecting if the material is monomaterial.
@@ -5660,16 +5538,20 @@ class MaterialParameterAssessmentDialog(QDialog):
             if parent_config:
                 materials_path = parent_config.materials_json
             else:
-                materials_path = "app_data/materials_validation.json"
+                materials_path = Config().materials_json
             with open(materials_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
                 materials_db = data.get("materials", {})
         except Exception as e:
             print(f"⚠️ Materialien konnten nicht geladen werden: {e}")
 
-        # Get material data (existing from DB or default)
-        self.material_data = materials_db.get(material_name, {})
+        # Keep saved part assessments when reopening the editor. Older
+        # assessments can inherit missing fields from the material catalogue.
+        self.material_data = materials_db.get(material_name, {}).copy()
         self.density = self.material_data.get("density [kg/mm^3]")
+        saved = getattr(parent, "material_parameters", {}).get(material_name)
+        if isinstance(saved, dict):
+            self.material_data.update(saved)
 
         # Layout
         layout = QVBoxLayout(self)
@@ -5709,6 +5591,12 @@ class MaterialParameterAssessmentDialog(QDialog):
         if val is not None:
             self.recycling_criticality_combo.setCurrentText("Yes" if val else "No")
         form_layout.addRow("Recycling Criticality:", self.recycling_criticality_combo)
+
+        self.incineration_for_energy_recovery_combo = QComboBox()
+        self.incineration_for_energy_recovery_combo.addItems(["Yes", "No"])
+        val = self.material_data.get("incineration_for_energy_recovery", False)
+        self.incineration_for_energy_recovery_combo.setCurrentText("Yes" if val else "No")
+        form_layout.addRow("Incineration for energy recovery:", self.incineration_for_energy_recovery_combo)
 
 
         self.environmental_harmfulness_combo = QComboBox()
@@ -5767,7 +5655,7 @@ class MaterialParameterAssessmentDialog(QDialog):
 
         Returns:
             dict: Keys — recycling_percentage, recyclate_content,
-                recycling_criticality, environmental_harmfulness,
+                recycling_criticality, incineration_for_energy_recovery, environmental_harmfulness,
                 health_harmfulness, monomaterial, additives_or_fillers,
                 surface_coatings, availability.
 
@@ -5776,6 +5664,7 @@ class MaterialParameterAssessmentDialog(QDialog):
             "recycling_percentage": self.recycling_spinbox.value(),
             "recyclate_content": self.recyclate_spinbox.value(),
             "recycling_criticality": self.recycling_criticality_combo.currentText() == "Yes",
+            "incineration_for_energy_recovery": self.incineration_for_energy_recovery_combo.currentText() == "Yes",
             "environmental_harmfulness": self.environmental_harmfulness_combo.currentText() == "Yes",
             "health_harmfulness": self.health_harmfulness_combo.currentText() == "Yes",
             "monomaterial": self.monomaterial_combo.currentText() == "Yes",
@@ -5783,6 +5672,11 @@ class MaterialParameterAssessmentDialog(QDialog):
             "surface_coatings": self.surface_coatings_combo.currentText() == "Yes",
             "availability": self.availability_combo.currentText(),
         }
+
+def _positive_measurement(value):
+    """JSON measurements must be finite, positive numbers. Exclude booleans."""
+    return type(value) in (int, float) and 0 < value < math.inf
+
 
 class CalculationDialog(QDialog):
     """
@@ -5869,6 +5763,8 @@ class CalculationDialog(QDialog):
 
         # Add the status bar
         self.status_bar = QLabel("Status: Ready")
+        self.status_bar.setTextFormat(Qt.PlainText)
+        self.status_bar.setWordWrap(True)
         self.status_bar.setStyleSheet("padding: 5px; border: 1px solid #ccc; background-color: #f9f9f9;")
         layout.addWidget(self.status_bar)
 
@@ -5904,10 +5800,24 @@ class CalculationDialog(QDialog):
             - If an error occurs, the status bar is updated with the error message, and a critical error dialog is displayed.
         """
         self.status_bar.setText("Status: Starting calculations...\n")
+        self.all_parameters = {}
+        self.goal_scores = {}
+        self.r_strategy_scores = {}
 
         try:
-            # Calculate classification averages
-            self.calculate_classification_averages()
+            validate_goal_weights(self.goal_to_r_strategy)
+        except ValueError as exc:
+            self.status_bar.setText("Status: Calculation stopped. Correct the goal-to-R-strategy weights.")
+            QMessageBox.warning(self, "Invalid goal weights", str(exc))
+            return
+
+        try:
+            # Derive the assembly classification and validate its reference examples first.
+            if not self.calculate_classification_averages():
+                self.status_bar.setText(
+                    "Status: Calculation stopped. Check part classifications and assembly reference examples."
+                )
+                return
             current_status = self.status_bar.text()
             self.status_bar.setText(current_status + "Classification averages calculated.\n")
 
@@ -5934,11 +5844,13 @@ class CalculationDialog(QDialog):
             # Collect unique materials for all components
             self.collect_unique_component_materials()
 
-            # Collect unique materials for all components
-            self.find_lowest_density_material()
-
-            # Calculate the parameter total mass
-
+            skipped = self.find_lowest_density_material()
+            if skipped:
+                self.status_bar.setText(
+                    self.status_bar.text()
+                    + f"Mass comparison skipped materials with missing or invalid density in "
+                    f"{self.material_file_path}: {', '.join(sorted(skipped))}\n"
+                )
             self.calculate_parameter_total_mass()
 
             # Calculate the parameter number of components
@@ -5955,6 +5867,9 @@ class CalculationDialog(QDialog):
         
             #Calculate the binary material parameters
             self.calculate_parameters_material_binary()
+
+            # Calculate the mass share suitable for incineration with energy recovery
+            self.calculate_parameter_incineration_for_energy_recovery()
 
             #Calculate the recycling content and recyclate content parameters
             self.calculate_recycling_and_recyclate_content()
@@ -6039,8 +5954,8 @@ class CalculationDialog(QDialog):
 
         #Collect additional information 
         additional_info = {
-            "Total Mass [kg]": round(total_mass, 3),
-            "Total Volume [mm^3]": round(total_volume, 3),
+            "Total Mass [kg]": round(total_mass, 3) if total_mass is not None else "N/A",
+            "Total Volume [mm^3]": round(total_volume, 3) if total_volume is not None else "N/A",
             "Number of Components": self.number_of_components,
             "Materials": material_fractions,
             "Number of Materials": len(self.material_list),
@@ -6057,8 +5972,8 @@ class CalculationDialog(QDialog):
         """
         Calculate the total mass and volume of the main assembly.
 
-        This method extracts the total mass and volume of the main assembly from the hierarchical
-        structure data (`self.data`). If the data is invalid or no main assembly is found, it returns 0 for both values.
+        Refresh the first assembly from its parts. Missing measurements are returned as
+        None. If the project has no assembly, return (0, 0).
 
         Args:
             None
@@ -6079,10 +5994,8 @@ class CalculationDialog(QDialog):
         # Find the first assembly in the list under the "data" key
         for item in self.data["data"]:
             if isinstance(item, dict) and "components" in item:
-                # Extract the total mass and volume of the main assembly
-                total_mass = item.get("total mass [kg]", 0)
-                total_volume = item.get("volume [mm^3]", 0)  # Convert mm^3 to m^3
-                return total_mass, total_volume
+                volume, mass = accumulate_volume_and_mass(item)
+                return mass, volume
 
         # If no valid assembly is found, return 0
         return 0, 0
@@ -6127,7 +6040,7 @@ class CalculationDialog(QDialog):
                 for fraction in component_fractions:
                     material_type = fraction.get("type")
                     percentage = fraction.get("percentage", 0)
-                    if material_type and component_mass > 0:
+                    if material_type and component_mass is not None and component_mass > 0:
                         # Calculate the mass contribution of this material type
                         material_mass = (percentage / 100) * component_mass
                         material_fractions[material_type] = material_fractions.get(material_type, 0) + material_mass
@@ -6155,36 +6068,37 @@ class CalculationDialog(QDialog):
         return aggregated_fractions
 
     def calculate_classification_averages(self):
+        """Derive the main assembly class and load its reference averages.
+
+        Recompute from leaf part classifications on every run, including saved
+        projects with a missing or stale assembly classification. Return False
+        after one warning if no common parent or reference examples are available,
+        so calculations cannot continue with missing or stale averages.
         """
-        Calculate averages for various parameters based on the classification of the main assembly.
+        for name in (
+            "average_number_of_components", "average_number_of_materials",
+            "average_number_of_joining_connections", "average_number_of_joining_types",
+            "average_number_of_tools", "average_disassembly_time", "average_assembly_time",
+        ):
+            setattr(self, name, None)
 
-        This method retrieves the classification of the main assembly, finds examples for the classification
-        in the nested structure, and calculates averages for parameters such as the number of components,
-        materials, joining connections, tools, disassembly and (re-)assembly time.
-
-        Args:
-            None
-
-        Returns:
-            None
-
-        Notes:
-            - If the main assembly does not have a classification, a warning is displayed.
-            - If no examples are found for the classification, a warning is displayed.
-            - Averages are calculated only if valid examples are found.
-            - The calculated averages are stored as instance variables.
-        """
-        # Get the classification of the main assembly
-        main_classification = self.data.get("classification")
+        main_classification = update_assembly_classifications(self.data, self.classification_data)
         if not main_classification:
-            QMessageBox.warning(self, "Warning", "The main assembly does not have a classification.")
-            return
+            QMessageBox.warning(
+                self, "Classification unavailable",
+                "The assembly classification could not be derived from its parts. "
+                "Ensure every part has a valid classification with a shared parent in the classification file.",
+            )
+            return False
 
-        # Find the examples for the main classification in the nested structure
         examples = self.find_examples_in_nested_structure(self.classification_data, main_classification)
         if not examples:
-            QMessageBox.warning(self, "Warning", f"No examples found for classification '{main_classification}'.")
-            return
+            QMessageBox.warning(
+                self, "Classification examples unavailable",
+                f"No reference examples are available for the derived assembly classification '{main_classification}'. "
+                "Add assembly reference examples to this classification before calculating.",
+            )
+            return False
 
         # Initialize sums and counts for averaging
         total_components = 0
@@ -6203,17 +6117,16 @@ class CalculationDialog(QDialog):
             total_joining_connections += example.get("number_joining_connections", 0)
             total_different_joining_connections += example.get("number_of_different_joining_connections", 0)
             total_tools += example.get("number_of_tools", 0)
-            # Safely convert disassembly_time [s] to an integer
+            # Preserve fractional seconds in numeric or string reference times.
             try:
-                total_disassembly_time += int(example.get("disassembly_time [s]", 0))
-            except ValueError:
-                total_disassembly_time += 0  # Default to 0 if conversion fail
-            
-            # Safely convert disassembly_time [s] to an integer
+                total_disassembly_time += float(example.get("disassembly_time [s]", 0))
+            except (TypeError, ValueError):
+                total_disassembly_time += 0
+
             try:
-                total_assembly_time += int(example.get("assembly_time [s]", 0))
-            except ValueError:
-                total_assembly_time += 0  # Default to 0 if conversion fail
+                total_assembly_time += float(example.get("assembly_time [s]", 0))
+            except (TypeError, ValueError):
+                total_assembly_time += 0
         
         # Calculate averages and store them as instance variables
         self.average_number_of_components = total_components / example_count
@@ -6223,6 +6136,7 @@ class CalculationDialog(QDialog):
         self.average_number_of_tools = total_tools / example_count
         self.average_disassembly_time = total_disassembly_time / example_count
         self.average_assembly_time = total_assembly_time / example_count
+        return True
 
     
     def find_examples_in_nested_structure(self, classification_data, main_classification):
@@ -6703,7 +6617,7 @@ class CalculationDialog(QDialog):
             None
 
         Returns:
-            None
+            set: Names of reference materials without a usable density.
 
         Notes:
             - The method assumes that `self.unique_component_materials` contains a list of components,
@@ -6718,6 +6632,7 @@ class CalculationDialog(QDialog):
 
         # Initialize a list to store the results
         lowest_density_materials = []
+        skipped = set()
 
         # Iterate over each component in unique_component_materials
         for entry in self.unique_component_materials:
@@ -6729,11 +6644,13 @@ class CalculationDialog(QDialog):
             lowest_density_material = None
             for material in materials:
                 material_data = self.material_data.get(material)
-                if material_data and "density [kg/mm^3]" in material_data:
-                    density = material_data["density [kg/mm^3]"]
-                    if density < lowest_density:
-                        lowest_density = density
-                        lowest_density_material = material
+                density = material_data.get("density [kg/mm^3]") if material_data else None
+                if not _positive_measurement(density):
+                    skipped.add(str(material))
+                    continue
+                if density < lowest_density:
+                    lowest_density = density
+                    lowest_density_material = material
 
             # Store the result for the component
             if lowest_density_material:
@@ -6745,6 +6662,7 @@ class CalculationDialog(QDialog):
 
         # Store the results in self
         self.lowest_density_materials = lowest_density_materials
+        return skipped
     
     def calculate_parameter_total_mass(self):
         """
@@ -6777,7 +6695,9 @@ class CalculationDialog(QDialog):
                     component_name = component.get("name", "Unnamed Component")
                     volume = component.get("volume [mm^3]", 0)
                     current_density = component.get("density [kg/mm^3]", None)
-                    current_mass = volume * current_density if current_density else None
+                    if not _positive_measurement(volume) or not _positive_measurement(current_density):
+                        continue
+                    current_mass = volume * current_density
 
                     # Find the lowest density material for the component
                     lowest_density_entry = next(
@@ -6957,6 +6877,7 @@ class CalculationDialog(QDialog):
         Notes:
             - The method uses a set cover algorithm to find the minimum number of material groups
             that cover all classification sets.
+            - The score is capped at 1 if the reference requires more material types than the assembly uses.
             - If no materials are found (division by zero), the parameter is set to None.
             - The result is stored in `self.parameter_number_of_materials`.
         """
@@ -7001,7 +6922,9 @@ class CalculationDialog(QDialog):
 
         # Step 4: Calculate the quotient
         if current_number_of_material_types > 0:
-            self.parameter_number_of_materials = minimum_number_of_material_types / current_number_of_material_types
+            self.parameter_number_of_materials = min(
+                minimum_number_of_material_types / current_number_of_material_types, 1.0
+            )
         else:
             self.parameter_number_of_materials = None  # Handle division by zero if no materials are found
 
@@ -7114,6 +7037,53 @@ class CalculationDialog(QDialog):
                 target_value=target_value
             )
     
+    def calculate_parameter_incineration_for_energy_recovery(self):
+        """Return the eligible share of the assembly's known part mass (0 to 1).
+
+        Count each leaf occurrence once, excluding aggregate subassembly masses.
+        Use a leaf's mass [kg], falling back to total mass [kg] when it is unset.
+        Only positive, finite numeric masses contribute to the calculation.
+        All such masses enter the denominator, including parts whose material or
+        incineration flag is unknown. Only materials explicitly assessed True
+        for incineration_for_energy_recovery enter the numerator.
+        Return None when there is no usable part mass or materials database.
+        """
+        self.parameter_incineration_for_energy_recovery = None
+        if not isinstance(self.material_data, dict):
+            return None
+
+        total_mass = 0.0
+        eligible_mass = 0.0
+
+        def collect_part_masses(components):
+            nonlocal total_mass, eligible_mass
+            for component in components:
+                children = component.get("components") or []
+                if children:
+                    collect_part_masses(children)
+                    continue
+
+                mass = component.get("mass [kg]")
+                if mass is None:
+                    mass = component.get("total mass [kg]")
+                if (
+                    isinstance(mass, bool)
+                    or not isinstance(mass, (int, float))
+                    or not math.isfinite(mass)
+                    or mass <= 0
+                ):
+                    continue
+
+                total_mass += mass
+                material = self.material_data.get(component.get("material"), {})
+                if material.get("incineration_for_energy_recovery") is True:
+                    eligible_mass += mass
+
+        collect_part_masses(self.data.get("data", []))
+        if total_mass > 0:
+            self.parameter_incineration_for_energy_recovery = eligible_mass / total_mass
+        return self.parameter_incineration_for_energy_recovery
+
     def calculate_recycling_and_recyclate_content(self):
         """
         Calculates the average recycling percentage and recyclate content
@@ -7143,6 +7113,13 @@ class CalculationDialog(QDialog):
         for material in self.material_list:
             if material in self.material_data:
                 material_info = self.material_data[material]
+                for field in ("recycling_percentage", "recyclate_content"):
+                    value = material_info.get(field, 0)
+                    if type(value) not in (int, float) or not 0 <= value <= 100:
+                        raise ValueError(
+                            f"Use Materials > Update Material to set {field} for {material!r} "
+                            f"to a percentage between 0 and 100 in {self.material_file_path}."
+                        )
                 total_recycling_percentage += material_info.get("recycling_percentage", 0)
                 total_recyclate_content += material_info.get("recyclate_content", 0)
                 material_count += 1
@@ -7516,6 +7493,7 @@ class CalculationDialog(QDialog):
         # Add material binary parameters
         material_binary_keys = [
             "parameter_recycling_criticality",
+            "parameter_incineration_for_energy_recovery",
             "parameter_environmental_harmfulness",
             "parameter_health_harmfulness",
             "parameter_additives_or_fillers",
@@ -7600,6 +7578,10 @@ class CalculationDialog(QDialog):
             - If no valid scores or weightings are found for an R-strategy, its score is set to `None`.
             - The results are stored in the `self.r_strategy_scores` attribute.
         """
+
+        # Reject malformed rows before positional lookup can shift weights to another strategy.
+        self.r_strategy_scores = {}
+        validate_goal_weights(self.goal_to_r_strategy)
 
         # Initialize a dictionary to store the R-strategy scores
         r_strategy_scores = {f"R{i}": 0 for i in range(10)}
@@ -7696,6 +7678,7 @@ class GoalDialog(QDialog):
         super().__init__(parent)
         self.goal_to_r_strategy_file_path = config.goal_to_r_strategy_json
         self.goal_data = load_json_file(self.goal_to_r_strategy_file_path)
+        validate_goal_weights(self.goal_data)
 
 
         self.setWindowTitle("Goal Weighting")
@@ -7762,6 +7745,11 @@ class GoalDialog(QDialog):
             - The method writes the updated `self.goal_data` to the file specified by `self.goal_to_r_strategy_file_path`.
             - It uses the `dump_file` function to handle the file writing.
         """
+        try:
+            validate_goal_weights(self.goal_data)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid goal weights", str(exc))
+            return
         dump_file(self.goal_data, self.goal_to_r_strategy_file_path)
 
 class ParameterAssignmentDialog(QDialog):
@@ -8891,7 +8879,8 @@ class ParameterResultsDialog(QDialog):
         # Add each parameter as a label-value pair
         for key, value in all_parameters.items():
             formatted_key = key.replace("_", " ").capitalize()
-            label = QLabel(f"<b>{formatted_key}:</b> {round(value, 2)}")
+            formatted_value = round(value, 2) if isinstance(value, (int, float)) else "N/A"
+            label = QLabel(f"<b>{formatted_key}:</b> {formatted_value}")
             label.setWordWrap(True)
             layout.addWidget(label)
 
